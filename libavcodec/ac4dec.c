@@ -3992,6 +3992,77 @@ static int mono_data(AC4DecodeContext *s, Substream *ss,
 
 
 /* Clause 4.2.6.14 7_X_channel_element() (Part 2 Table 33) */
+/*
+7_X_channel_element(channel_mode, b_iframe) {
+    7_X_codec_mode ............................................................... 2
+    if (b_iframe) {
+        if (7_X_codec_mode != SIMPLE) {
+            aspx_config()
+        }
+        if (7_X_codec_mode == ASPX_ACPL_1) {
+            acpl_config_1ch(PARTIAL)
+        }
+        if (7_X_codec_mode == ASPX_ACPL_2) {
+            acpl_config_1ch(FULL)
+        }
+    }
+    if (channel_mode == "7.1") {
+        mono_data(1)         // LFE
+    }
+    if (7_X_codec_mode == ASPX_ACPL_1 || 7_X_codec_mode == ASPX_ACPL_2) {
+        companding_control(5)
+    }
+    coding_config ................................................................ 2
+    switch (coding_config) {
+        case 0:
+            2ch_mode ............................................................. 1
+            two_channel_data()
+            two_channel_data()
+            break;
+        case 1:
+            three_channel_data()
+            two_channel_data()
+            break;
+        case 2:
+            four_channel_data()
+            break;
+        case 3:
+            five_channel_data()
+            break;
+    }
+    if (7_X_codec_mode == SIMPLE || 7_X_codec_mode == ASPX) {
+        if (b_use_sap_add_ch) .................................................... 1
+        {
+            chparam_info()
+            chparam_info()
+        }
+        two_channel_data()   // additional channels
+    }
+    if (7_X_codec_mode == ASPX_ACPL_1) {
+        max_sfb_master ................................................... n_side_bits
+        chparam_info()
+        chparam_info()
+        sf_data(ASF)
+        sf_data(ASF)
+    }
+    if (coding_config == 0 || coding_config == 2) {
+        mono_data(0)
+    }
+    if (7_X_codec_mode != SIMPLE) {
+        aspx_data_2ch()
+        aspx_data_2ch()
+        aspx_data_1ch()
+    }
+    if (7_X_codec_mode == ASPX) {
+        aspx_data_2ch()
+    }
+    if (7_X_codec_mode == ASPX_ACPL_1 || 7_X_codec_mode == ASPX_ACPL_2) {
+        acpl_data_1ch()
+        acpl_data_1ch()
+    }
+}
+The variable n_side_bits used for max_sfb_master is derived from the largest transform length signaled in the preceding X_channel_data() elements. For coding_config == 0, this derivation depends specifically on the channel pair from which additional channels originate.
+*/
 static int channel_element_7x(AC4DecodeContext *s, int channel_mode, int iframe)
 {
     GetBitContext *gb = &s->gbc;
