@@ -1,27 +1,47 @@
 /*
  * AC-4 Audio Decoder
  *
- * This file is part of FFmpeg.
+ * This file is part of Librempeg
  *
- * FFmpeg is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Lesser General Public
- * License as published by the Free Software Foundation; either
- * version 2.1 of the License, or (at your option) any later version.
+ * Librempeg is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
  *
- * FFmpeg is distributed in the hope that it will be useful,
+ * Librempeg is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * Lesser General Public License for more details.
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
  *
- * You should have received a copy of the GNU Lesser General Public
- * License along with FFmpeg; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ * You should have received a copy of the GNU General Public License along
+ * with Librempeg; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
  */
 
 #ifndef AVCODEC_AC4DEC_DATA_H
 #define AVCODEC_AC4DEC_DATA_H
 
 #include <stdint.h>
+#include <libavutil/mem.h>
+
+static const AVRational resampling_ratios[] = {
+    {25025, 24000},
+    {25, 24},
+    {15, 16},
+    {25025, 24000},
+    {25, 24},
+    {25025, 24000},
+    {25, 24},
+    {15, 16},
+    {25025, 24000},
+    {25, 24},
+    {15, 16},
+    {25025, 24000},
+    {25, 24},
+    {1, 1},
+    {1, 1},
+    {1, 1},
+};
 
 static const uint8_t aspx_hcb_env_level_15_f0_bits[71] = {
      7,  9,  9,  9,  9,  8,  8,  7,  7,  7,  7,  7,  6,  6,  6,  6,
@@ -331,21 +351,25 @@ static const uint16_t aspx_hcb_noise_balance_dt_codes[25] = {
     0x0007f8, 0x0007f9, 0x0007fa, 0x0007fb,
 };
 
-static uint8_t aspx_codebook_signal_off[2][2][3] = {
+static const uint8_t aspx_codebook_signal_off[2][2] = { { 70, 35 }, { 24, 12 } };
+
+static const uint8_t acpl_codebook_signal_off[4][2][3] = {
     {
-        {  0, 70, 70, },
-        { 36, 35, 35, },
-    },
-    {
-        { 25, 24, 24, },
-        { 13, 12, 12, },
+        { 0, 16, 16 },
+        { 0, 32, 32 },
+    }, {
+        { 0, 4, 4 },
+        { 0, 8, 8 },
+    }, {
+        { 0,  8,  8 },
+        { 0, 16, 16 },
+    }, {
+        { 10, 20, 20 },
+        { 20, 40, 40 },
     },
 };
 
-static uint8_t aspx_codebook_noise_off[2][3] = {
-        { 30, 29, 29, },
-        { 13, 12, 12, },
-};
+static const uint8_t aspx_codebook_noise_off[2] = { 29, 12 };
 
 static const uint8_t scale_factors_bits[121] = {
     17, 14, 14, 14, 14, 14, 14, 15, 14, 14, 14, 14, 14, 14, 14, 14,
@@ -453,14 +477,6 @@ static const uint8_t n_grp_bits_b[4] = {
 
 static const uint8_t n_grp_bits_c[4] = {
     3, 1, 0, 0,
-};
-
-static const uint8_t channel_mode_bits_v1[] = {
-    1, 2, 4, 4, 4, 7, 7, 7, 7, 7, 7,
-};
-
-static const uint16_t channel_mode_codes_v1[] = {
-    0, 2, 12, 13, 14, 120, 121, 122, 123, 124, 125,
 };
 
 static const uint8_t channel_mode_bits[] = {
@@ -896,7 +912,7 @@ static const uint8_t sbg_template_highres[] = {
     36, 38, 40, 42, 44, 47, 50, 53, 56, 59, 62,
 };
 
-static const int tab_border[5][3][5] = {
+static const uint8_t tab_border[5][3][5] = {
     {
         { 0, 6, 0, 0, 0, },
         { 0, 3, 6, 0, 0, },
@@ -1268,7 +1284,7 @@ static const uint32_t acpl_hcb_gamma_fine_dt_codes[81] = {
     0x031e10,
 };
 
-static const float qwin[640] = {
+DECLARE_ASM_CONST(16, float, qwin)[640] = {
     0,
     1.990318758627504e-004,  2.494762615491542e-004,  3.021769445225078e-004,
     3.548460080857985e-004,  4.058915811480806e-004,  4.546408052001889e-004,
@@ -1669,4 +1685,4 @@ static const float aspx_noise[512][2] = {
     { 0.998266, 0.0588631}, {-0.145619, 0.989341}
 };
 
-#endif /* AVCODEC_AC4DECDATA_H */
+#endif /* AVCODEC_AC4DEC_DATA_H */
