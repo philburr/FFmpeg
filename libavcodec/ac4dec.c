@@ -518,8 +518,10 @@ enum ACPLMode {
 
 enum SubstreamType {
     ST_SUBSTREAM,
-    ST_PRESENTATION,
     ST_HSF_EXT_SUBSTREAM,
+    ST_EMDF_SUBSTREAM,
+    ST_PRESENTATION_SUBSTREAM,
+    ST_OAMD_SUBSTREAM,
 };
 
 enum StereoMode {
@@ -915,6 +917,7 @@ static int emdf_payloads_substream_info(AC4DecodeContext *s, EMDFInfo *e)
     e->substream_index = get_bits(gb, 2);
     if (e->substream_index == 3)
         e->substream_index += variable_bits(gb, 2);
+    s->substream_type[e->substream_index] = ST_EMDF_SUBSTREAM;
 
     return 0;
 }
@@ -1130,9 +1133,11 @@ static int ac4_presentation_info(AC4DecodeContext *s, PresentationInfo *p)
                 ret = ac4_substream_info(s, p, &p->ssinfo[0]);
                 if (ret < 0)
                     return ret;
-                ret = ac4_hsf_ext_substream_info(s, &p->ssinfo[0], p->hsf_ext);
-                if (ret < 0)
-                    return ret;
+                if (p->hsf_ext) {
+                    ret = ac4_hsf_ext_substream_info(s, &p->ssinfo[0], p->hsf_ext);
+                    if (ret < 0)
+                        return ret;
+                }
                 ret = ac4_substream_info(s, p, &p->ssinfo[1]);
                 if (ret < 0)
                     return ret;
@@ -1142,9 +1147,11 @@ static int ac4_presentation_info(AC4DecodeContext *s, PresentationInfo *p)
                 ret = ac4_substream_info(s, p, &p->ssinfo[0]);
                 if (ret < 0)
                     return ret;
-                ret = ac4_hsf_ext_substream_info(s, &p->ssinfo[0], p->hsf_ext);
-                if (ret < 0)
-                    return ret;
+                if (p->hsf_ext) {
+                    ret = ac4_hsf_ext_substream_info(s, &p->ssinfo[0], p->hsf_ext);
+                    if (ret < 0)
+                        return ret;
+                }
                 ret = ac4_substream_info(s, p, &p->ssinfo[1]);
                 if (ret < 0)
                     return ret;
@@ -1156,9 +1163,11 @@ static int ac4_presentation_info(AC4DecodeContext *s, PresentationInfo *p)
                 ret = ac4_substream_info(s, p, &p->ssinfo[0]);
                 if (ret < 0)
                     return ret;
-                ret = ac4_hsf_ext_substream_info(s, &p->ssinfo[0], p->hsf_ext);
-                if (ret < 0)
-                    return ret;
+                if (p->hsf_ext) {
+                    ret = ac4_hsf_ext_substream_info(s, &p->ssinfo[0], p->hsf_ext);
+                    if (ret < 0)
+                        return ret;
+                }
             default:
                 presentation_config_ext_info(s);
             }
@@ -1220,7 +1229,7 @@ static int presentation_substream_info(AC4DecodeContext *s, PresentationSubstrea
     psi->substream_index = get_bits(gb, 2);
     if (psi->substream_index == 3)
         psi->substream_index += variable_bits(gb, 2);
-    s->substream_type[psi->substream_index] = ST_PRESENTATION;
+    s->substream_type[psi->substream_index] = ST_PRESENTATION_SUBSTREAM;
     av_log(s->avctx, AV_LOG_DEBUG, "presentation substream index: %d\n", psi->substream_index);
 
     return 0;
@@ -1260,6 +1269,7 @@ static int oamd_substream_info(AC4DecodeContext *s, SubstreamGroupInfo *ssi,
         int substream_index = get_bits(gb, 2);
         if (substream_index == 3)
             substream_index += variable_bits(gb, 2);
+        s->substream_type[substream_index] = ST_OAMD_SUBSTREAM;
     }
 
     return 0;
@@ -6639,7 +6649,7 @@ static int ac4_decode_frame(AVCodecContext *avctx, AVFrame *frame,
                  ret = ac4_substream(s, &s->pinfo[presentation].ssinfo[substream_cnt]);
             substream_cnt++;
             break;
-        case ST_PRESENTATION:
+        case ST_PRESENTATION_SUBSTREAM:
             skip_bits_long(gb, s->substream_size[i] * 8);
             break;
         case ST_HSF_EXT_SUBSTREAM:
