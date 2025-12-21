@@ -1282,6 +1282,15 @@ static int ac4_substream_info_chan(AC4DecodeContext *s, SubstreamGroupInfo *g,
     if (ssi->channel_mode == 16)
         ssi->channel_mode += variable_bits(gb, 2);
 
+    if (ssi->channel_mode >= SURROUND_7_0__3_4_0 && ssi->channel_mode <= SURROUND_7_1__3_2_2) {
+        for (int i = 0; i < s->nb_presentations; i++) {
+            if (s->pinfo[i].presentation_version == 2) {
+                ssi->channel_mode = STEREO; /* immersive stereo */
+                break;
+            }
+        }
+    }
+
     if (ssi->channel_mode == SURROUND_7_0_4 ||
         ssi->channel_mode == SURROUND_7_1_4 ||
         ssi->channel_mode == SURROUND_9_0_4 ||
