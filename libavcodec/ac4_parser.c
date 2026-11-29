@@ -173,11 +173,12 @@ static int ac4_parse(AVCodecParserContext *s1, AVCodecContext *avctx,
     resampling_ratio = resampling_ratios[frame_rate_index];
     s1->key_frame = get_bits1(gb);
 
-    s1->duration = frame_len_base_48khz[frame_rate_index];
+    /* The decoder outputs at the external rate (48 kHz, or 44.1 kHz with frame_rate_index
+     * 13): frame_len_base * resampling ratio samples per frame, e.g. 1920 at 25 fps and
+     * 1601.6 (rounded) at 29.97 fps. */
     avctx->sample_rate = fs_index ? 48000 : 44100;
-    avctx->sample_rate = av_rescale(avctx->sample_rate,
-                                    resampling_ratio.den,
-                                    resampling_ratio.num);
+    s1->duration = av_rescale_rnd(frame_len_base_48khz[frame_rate_index],
+                                  resampling_ratio.num, resampling_ratio.den, AV_ROUND_NEAR_INF);
 
     return next;
 }
