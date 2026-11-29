@@ -243,7 +243,8 @@ typedef struct SubstreamChannel {
     int     acpl_interpolation_type;
     int     acpl_num_param_sets_cod;
     int     acpl_param_timeslot[2];
-    int     acpl_data[11][16];
+    int     acpl_data[11][2][16];     ///< Huffman-decoded values per [data type][parameter set][band]
+    uint8_t acpl_diff_type[11][2];    ///< 0 = DIFF_FREQ, 1 = DIFF_TIME, per [data type][parameter set]
 
     int     start_block, end_block;
     int     stride_flag;
@@ -436,6 +437,22 @@ typedef struct PresentationInfo {
     SubstreamInfo ssinfo[4];
 } PresentationInfo;
 
+#define ACPL_MAX_PARAM_BANDS 15
+#define ACPL_HIST            14    ///< longest decorrelator look-back (delay + filter length)
+
+/** State of one advanced coupling (A-CPL) module, kept across frames (ETSI TS 103 190-1 5.7.7). */
+typedef struct ACPLModule {
+    float x[2][ACPL_HIST + MAX_QMF_TSLOTS][MAX_QMF_BANDS]; ///< decorrelator input: history, then this frame
+    float u[2][ACPL_HIST + MAX_QMF_TSLOTS][MAX_QMF_BANDS]; ///< decorrelator output: history, then this frame
+    float peak_decay[ACPL_MAX_PARAM_BANDS];
+    float smooth[ACPL_MAX_PARAM_BANDS];
+    float smooth_peak_diff[ACPL_MAX_PARAM_BANDS];
+    float alpha_prev[MAX_QMF_BANDS];  ///< dequantized parameters of the previous frame, per QMF subband
+    float beta_prev[MAX_QMF_BANDS];
+    int   alpha_q_prev[16];           ///< quantized values of the last parameter set, for DIFF_TIME
+    int   beta_q_prev[16];
+} ACPLModule;
+
 typedef struct AC4DecodeContext {
     AVClass        *class;                  ///< class for AVOptions
     AVCodecContext *avctx;                  ///< parent context
@@ -486,6 +503,8 @@ typedef struct AC4DecodeContext {
     PresentationInfo   pinfo[16];
     SubstreamGroupInfo ssgroup[16];
     Substream          substream;
+
+    ACPLModule         acpl[2];
 } AC4DecodeContext;
 
 enum StrideFlag {
@@ -4067,7 +4086,7 @@ static int get_acpl_off(int data_type, int quant_mode, int hcb_type)
 static int acpl_huff_data(AC4DecodeContext *s,
                           int data_type, int data_bands,
                           int start_band, int quant_mode,
-                          int *data)
+                          int *data, uint8_t *diff_type_out)
 {
     GetBitContext *gb = &s->gbc;
     int diff_type;
@@ -4092,6 +4111,7 @@ static int acpl_huff_data(AC4DecodeContext *s,
     };
 
     diff_type = get_bits1(gb);
+    *diff_type_out = diff_type;
     if (diff_type == 0) { // DIFF_FREQ
         acpl_cb = get_acpl_hcb(data_type, quant_mode, F0);
         acpl_off = get_acpl_off(data_type, quant_mode, F0);
@@ -4131,7 +4151,8 @@ static int acpl_ec_data(AC4DecodeContext *s, Substream *ss,
     for (int ps = 0; ps < ssch->acpl_num_param_sets_cod + 1; ps++) {
         ret = acpl_huff_data(s, data_type, data_bands,
                              start_band, quant_mode,
-                             ssch->acpl_data[data_type]);
+                             ssch->acpl_data[data_type][ps],
+                             &ssch->acpl_diff_type[data_type][ps]);
         if (ret < 0)
             return ret;
     }
@@ -6835,6 +6856,268 @@ static void channels_companding(AC4DecodeContext *s, Substream *ss, int nb_ch)
     }
 }
 
+/*
+ * Advanced coupling (A-CPL) synthesis, ETSI TS 103 190-1 V1.4.1 clause 5.7.7. Covers the
+ * channel pair element and the 5_X element in codec modes ASPX_ACPL_1 and ASPX_ACPL_2.
+ */
+
+/* Table 203: dequantized alpha (fine); coarse index q maps to fine index 2q (table 205). */
+static const float acpl_alpha_dq[33] = {
+    -2.000000f, -1.809375f, -1.637500f, -1.484375f, -1.350000f, -1.234375f, -1.137500f, -1.059375f,
+    -1.000000f, -0.940625f, -0.862500f, -0.765625f, -0.650000f, -0.515625f, -0.362500f, -0.190625f,
+     0.000000f,
+     0.190625f,  0.362500f,  0.515625f,  0.650000f,  0.765625f,  0.862500f,  0.940625f,  1.000000f,
+     1.059375f,  1.137500f,  1.234375f,  1.350000f,  1.484375f,  1.637500f,  1.809375f,  2.000000f,
+};
+
+/* Table 204: dequantized beta (fine) [beta_q][ibeta]; coarse (table 206) is [2 beta_q][2 ibeta]. */
+static const float acpl_beta_dq[9][9] = {
+    { 0.0000000f, 0.0000000f, 0.0000000f, 0.0000000f, 0.0000000f, 0.0000000f, 0.0000000f, 0.0000000f, 0.0000000f },
+    { 0.2375000f, 0.2035449f, 0.1729297f, 0.1456543f, 0.1217188f, 0.1011230f, 0.0838672f, 0.0699512f, 0.0593750f },
+    { 0.5500000f, 0.4713672f, 0.4004688f, 0.3373047f, 0.2818750f, 0.2341797f, 0.1942188f, 0.1619922f, 0.1375000f },
+    { 0.9375000f, 0.8034668f, 0.6826172f, 0.5749512f, 0.4804688f, 0.3991699f, 0.3310547f, 0.2761230f, 0.2343750f },
+    { 1.4000000f, 1.1998440f, 1.0193750f, 0.8585938f, 0.7175000f, 0.5960938f, 0.4943750f, 0.4123438f, 0.3500000f },
+    { 1.9375000f, 1.6604980f, 1.4107420f, 1.1882319f, 0.9929688f, 0.8249512f, 0.6841797f, 0.5706543f, 0.4843750f },
+    { 2.5500000f, 2.1854300f, 1.8567190f, 1.5638670f, 1.3068750f, 1.0857420f, 0.9004688f, 0.7510547f, 0.6375000f },
+    { 3.2375000f, 2.7746389f, 2.3573050f, 1.9854980f, 1.6592190f, 1.3784670f, 1.1432420f, 0.9535449f, 0.8093750f },
+    { 4.0000000f, 3.4281249f, 2.9124999f, 2.4531250f, 2.0500000f, 1.7031250f, 1.4125000f, 1.1781250f, 1.0000000f },
+};
+
+/* Tables 199-201: decorrelator all-pass coefficients a[i] for D0, D1, D2 per subband region. */
+static const float acpl_decorr_k0[3][8] = {
+    { 1.0f,  0.5306f, -0.4533f, -0.6248f,  0.0424f,  0.4237f,  0.4311f,  0.1688f },
+    { 1.0f, -0.4178f,  0.1082f, -0.2368f, -0.1014f, -0.1052f, -0.3528f,  0.4665f },
+    { 1.0f,  0.4007f,  0.4747f,  0.2611f, -0.1211f, -0.4248f, -0.2989f, -0.1932f },
+};
+static const float acpl_decorr_k1[3][5] = {
+    { 1.0f,  0.5561f, -0.3039f, -0.5024f, -0.1850f },
+    { 1.0f,  0.0425f,  0.3235f, -0.1556f,  0.4958f },
+    { 1.0f, -0.4361f,  0.0345f,  0.5215f, -0.4178f },
+};
+static const float acpl_decorr_k2[3][3] = {
+    { 1.0f,  0.5773f,  0.3321f },
+    { 1.0f,  0.2327f, -0.3901f },
+    { 1.0f, -0.6057f,  0.3804f },
+};
+
+/* Pseudocode 121: differential decoding of one parameter type. */
+static void acpl_diff_decode(const int data[2][16], const uint8_t diff_type[2], int num_pset,
+                             int start, int num_bands, int prev[16], int out[2][16])
+{
+    for (int ps = 0; ps < num_pset; ps++) {
+        if (diff_type[ps] == 0) {
+            out[ps][start] = data[ps][start];
+            for (int i = start + 1; i < num_bands; i++)
+                out[ps][i] = out[ps][i - 1] + data[ps][i];
+        } else {
+            for (int i = start; i < num_bands; i++)
+                out[ps][i] = prev[i] + data[ps][i];
+        }
+        memcpy(prev, out[ps], sizeof(out[ps]));
+    }
+}
+
+/* Clause 5.7.7.7: decode and dequantize alpha1/beta1 of one acpl_data_1ch() element. */
+static int acpl_dequant_1ch(const Substream *ss, const SubstreamChannel *ssch, ACPLModule *m,
+                            float alpha[2][ACPL_MAX_PARAM_BANDS], float beta[2][ACPL_MAX_PARAM_BANDS])
+{
+    const int num_pset  = ssch->acpl_num_param_sets_cod + 1;
+    const int num_bands = acpl_num_param_bands[ss->acpl_num_param_bands_id];
+    const int start     = ss->acpl_param_band;
+    const int scale     = ss->acpl_quant_mode[0] ? 2 : 1; /* coarse indices map to fine ones */
+    int aq[2][16] = { { 0 } }, bq[2][16] = { { 0 } };
+
+    acpl_diff_decode(ssch->acpl_data[ALPHA1], ssch->acpl_diff_type[ALPHA1], num_pset,
+                     start, num_bands, m->alpha_q_prev, aq);
+    acpl_diff_decode(ssch->acpl_data[BETA1], ssch->acpl_diff_type[BETA1], num_pset,
+                     start, num_bands, m->beta_q_prev, bq);
+
+    for (int ps = 0; ps < num_pset; ps++) {
+        for (int pb = 0; pb < ACPL_MAX_PARAM_BANDS; pb++) {
+            int a, b, r;
+
+            if (pb < start || pb >= num_bands) {
+                alpha[ps][pb] = beta[ps][pb] = 0.f;
+                continue;
+            }
+            a = av_clip(aq[ps][pb] * scale, 0, 32);
+            b = av_clip(bq[ps][pb] * scale, 0, 8);
+            r = a & 15;
+            alpha[ps][pb] = acpl_alpha_dq[a];
+            beta[ps][pb]  = acpl_beta_dq[b][r <= 8 ? r : 16 - r];
+        }
+    }
+
+    return num_pset;
+}
+
+/* Pseudocode 109. */
+static float acpl_interpolate(const SubstreamChannel *ssch, const float param[2][ACPL_MAX_PARAM_BANDS],
+                              const float *prev, int num_pset, int pb, int sb, int ts, int num_ts)
+{
+    if (ssch->acpl_interpolation_type == 0) {
+        if (num_pset == 1)
+            return prev[sb] + (ts + 1) * (param[0][pb] - prev[sb]) / num_ts;
+        if (ts < num_ts / 2)
+            return prev[sb] + (ts + 1) * (param[0][pb] - prev[sb]) / (num_ts / 2);
+        return param[0][pb] + (ts - num_ts / 2 + 1) * (param[1][pb] - param[0][pb]) / (num_ts - num_ts / 2);
+    }
+
+    if (ts < ssch->acpl_param_timeslot[0])
+        return prev[sb];
+    if (num_pset == 1 || ts < ssch->acpl_param_timeslot[1])
+        return param[0][pb];
+    return param[1][pb];
+}
+
+/* Pseudocode 111 (decorrelator d on the module's input, both QMF components). */
+static void acpl_decorrelate(ACPLModule *m, int d, int num_ts)
+{
+    for (int c = 0; c < 2; c++) {
+        for (int sb = 0; sb < MAX_QMF_BANDS; sb++) {
+            const float *a;
+            int len, delay;
+
+            if (sb < 7) {
+                a = acpl_decorr_k0[d]; len = 7; delay = 7;
+            } else if (sb < 23) {
+                a = acpl_decorr_k1[d]; len = 4; delay = 10;
+            } else {
+                a = acpl_decorr_k2[d]; len = 2; delay = 12;
+            }
+
+            for (int ts = 0; ts < num_ts; ts++) {
+                const int t = ACPL_HIST + ts;
+                float acc = a[len] * m->x[c][t - delay][sb];
+
+                for (int i = 1; i <= len; i++)
+                    acc += a[len - i] * m->x[c][t - i - delay][sb] - a[i] * m->u[c][t - i][sb];
+                m->u[c][t][sb] = acc; /* a[0] = 1 */
+            }
+        }
+    }
+}
+
+/* Pseudocode 112/113: transient ducker gains per time slot and (15-band) parameter band. */
+static void acpl_ducker_gains(ACPLModule *m, int num_ts, float gain[MAX_QMF_TSLOTS][ACPL_MAX_PARAM_BANDS])
+{
+    const float ALPHA = 0.76592833836465f, ALPHA_SMOOTH = 0.25f, GAMMA = 1.5f, EPSILON = 1.0e-9f;
+
+    for (int ts = 0; ts < num_ts; ts++) {
+        float energy[ACPL_MAX_PARAM_BANDS] = { 0 };
+
+        for (int sb = 0; sb < MAX_QMF_BANDS; sb++) {
+            const float re = m->x[0][ACPL_HIST + ts][sb];
+            const float im = m->x[1][ACPL_HIST + ts][sb];
+
+            energy[sb_to_pb(0, sb)] += re * re + im * im;
+        }
+
+        for (int pb = 0; pb < ACPL_MAX_PARAM_BANDS; pb++) {
+            if (ALPHA * m->peak_decay[pb] < energy[pb])
+                m->peak_decay[pb] = energy[pb];
+            else
+                m->peak_decay[pb] *= ALPHA;
+            m->smooth[pb] = (1.f - ALPHA_SMOOTH) * m->smooth[pb] + ALPHA_SMOOTH * energy[pb];
+            m->smooth_peak_diff[pb] = (1.f - ALPHA_SMOOTH) * m->smooth_peak_diff[pb] +
+                                      ALPHA_SMOOTH * (m->peak_decay[pb] - energy[pb]);
+            if (GAMMA * m->smooth_peak_diff[pb] > m->smooth[pb])
+                gain[ts][pb] = m->smooth[pb] / (GAMMA * (m->smooth_peak_diff[pb] + EPSILON));
+            else
+                gain[ts][pb] = 1.f;
+        }
+    }
+}
+
+/*
+ * One A-CPL module (pseudocode 115-117): x0 = in0 (parameters in in0's acpl data), optional
+ * residual in1, decorrelator d. Writes z0 to out0 and z1 * out1_gain to out1; out0 may be
+ * in0 and out1 may be in1.
+ */
+static void acpl_module(AC4DecodeContext *s, Substream *ss, ACPLModule *m, int d,
+                        SubstreamChannel *in0, SubstreamChannel *in1,
+                        SubstreamChannel *out0, SubstreamChannel *out1, float out1_gain)
+{
+    const int num_ts = s->num_qmf_timeslots;
+    const int id = ss->acpl_num_param_bands_id;
+    float alpha[2][ACPL_MAX_PARAM_BANDS], beta[2][ACPL_MAX_PARAM_BANDS];
+    float gain[MAX_QMF_TSLOTS][ACPL_MAX_PARAM_BANDS];
+    int num_pset;
+
+    for (int c = 0; c < 2; c++)
+        for (int ts = 0; ts < num_ts; ts++)
+            for (int sb = 0; sb < MAX_QMF_BANDS; sb++)
+                m->x[c][ACPL_HIST + ts][sb] = 2.f * in0->Q[c][ts][sb];
+
+    acpl_decorrelate(m, d, num_ts);
+    acpl_ducker_gains(m, num_ts, gain);
+    num_pset = acpl_dequant_1ch(ss, in0, m, alpha, beta);
+
+    for (int sb = 0; sb < MAX_QMF_BANDS; sb++) {
+        const int pb = sb_to_pb(id, sb);
+        const int dpb = sb_to_pb(0, sb);
+
+        for (int ts = 0; ts < num_ts; ts++) {
+            const float a = acpl_interpolate(in0, alpha, m->alpha_prev, num_pset, pb, sb, ts, num_ts);
+            const float b = acpl_interpolate(in0, beta,  m->beta_prev,  num_pset, pb, sb, ts, num_ts);
+
+            for (int c = 0; c < 2; c++) {
+                const float x0 = m->x[c][ACPL_HIST + ts][sb];
+                const float x1 = in1 ? 2.f * in1->Q[c][ts][sb] : 0.f;
+                const float y  = m->u[c][ACPL_HIST + ts][sb] * gain[ts][dpb];
+                float z0, z1;
+
+                if (sb < ss->acpl_qmf_band) {
+                    z0 = 0.5f * (x0 + x1);
+                    z1 = 0.5f * (x0 - x1);
+                } else {
+                    z0 = 0.5f * (x0 * (1.f + a) + y * b);
+                    z1 = 0.5f * (x0 * (1.f - a) - y * b);
+                }
+                out0->Q[c][ts][sb] = z0;
+                out1->Q[c][ts][sb] = z1 * out1_gain;
+            }
+        }
+    }
+
+    /* pseudocode 110, then keep the decorrelator history */
+    for (int sb = 0; sb < MAX_QMF_BANDS; sb++) {
+        const int pb = sb_to_pb(id, sb);
+
+        m->alpha_prev[sb] = alpha[num_pset - 1][pb];
+        m->beta_prev[sb]  = beta[num_pset - 1][pb];
+    }
+    for (int c = 0; c < 2; c++) {
+        memmove(m->x[c], m->x[c][num_ts], sizeof(m->x[c][0]) * ACPL_HIST);
+        memmove(m->u[c], m->u[c][num_ts], sizeof(m->u[c][0]) * ACPL_HIST);
+    }
+}
+
+static void acpl_processing(AC4DecodeContext *s, Substream *ss, int channel_mode)
+{
+    const int partial = ss->codec_mode == CM_ASPX_ACPL_1;
+
+    if (ss->codec_mode != CM_ASPX_ACPL_1 && ss->codec_mode != CM_ASPX_ACPL_2)
+        return;
+
+    switch (channel_mode) {
+    case 1: /* channel pair element, clause 5.7.7.5 */
+        acpl_module(s, ss, &s->acpl[0], 0, &ss->ssch[0], partial ? &ss->ssch[1] : NULL,
+                    &ss->ssch[0], &ss->ssch[1], 1.f);
+        break;
+    case 3:
+    case 4: /* 5_X element, clause 5.7.7.6.1: L -> (L, Ls), R -> (R, Rs); C passes through.
+             * ASPX_ACPL_1 residuals are only located for coding_config 1 (channels 3, 4). */
+        acpl_module(s, ss, &s->acpl[0], 0, &ss->ssch[0],
+                    partial && ss->coding_config ? &ss->ssch[3] : NULL,
+                    &ss->ssch[0], &ss->ssch[3], M_SQRT2);
+        acpl_module(s, ss, &s->acpl[1], 1, &ss->ssch[1],
+                    partial && ss->coding_config ? &ss->ssch[4] : NULL,
+                    &ss->ssch[1], &ss->ssch[4], M_SQRT2);
+        break;
+    }
+}
+
 static void decode_channel(AC4DecodeContext *s, int ch, float *pcm)
 {
     Substream *ss = &s->substream;
@@ -6953,6 +7236,8 @@ static int ac4_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     if (ret < 0)
         goto error;
 
+    acpl_processing(s, &s->substream, ssinfo->channel_mode);
+
     if (get_bits_left(gb) > 0)
         av_log(s->avctx, AV_LOG_DEBUG, "underread %d\n", get_bits_left(gb));
 
@@ -6989,6 +7274,7 @@ static av_cold void ac4_flush(AVCodecContext *avctx)
 
     s->have_iframe = 0;
     s->sequence_counter_prev = 0;
+    memset(s->acpl, 0, sizeof(s->acpl));
 }
 
 static av_cold int ac4_decode_end(AVCodecContext *avctx)
