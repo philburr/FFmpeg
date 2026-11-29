@@ -332,8 +332,21 @@ typedef struct Substream {
 
     DECLARE_ALIGNED(32, float, g_sum)[MAX_QMF_TSLOTS];
 
-    SubstreamChannel ssch[12];
+    /* Channel slots. The immersive_channel_element uses slots 0-12 for its intermediate
+     * tracks A-M (ETSI TS 103 190-2 table 19), IM_LFE for the LFE, and slots holding the
+     * chparam_info() of b_use_sap_add_ch (IM_SAP_ADD + 0..1) and of a'j (IM_APRIME + 0..5). */
+    SubstreamChannel ssch[23];
+
+    uint8_t im_5fronts;
+    uint8_t im_nb_aprime;
+    uint8_t im_nb_pairs;
+    uint8_t im_pairs[8][2];   ///< immersive two_channel_data pairs that need stereo processing
 } Substream;
+
+#define IM_LFE       13
+#define IM_SAP_ADD   15
+#define IM_APRIME    17
+#define IM_NB_SLOTS  14       ///< slots holding audio in an immersive_channel_element
 
 typedef struct PresentationSubstreamInfo {
     int     alternative;
@@ -504,7 +517,7 @@ typedef struct AC4DecodeContext {
     SubstreamGroupInfo ssgroup[16];
     Substream          substream;
 
-    ACPLModule         acpl[2];
+    ACPLModule         acpl[6];
 } AC4DecodeContext;
 
 enum StrideFlag {
@@ -4537,35 +4550,71 @@ static int immers_cfg(AC4DecodeContext *s, Substream *ss)
     return 0;
 }
 
-static const uint8_t immersive_ch_index[2][2][2] = {
-    {
-        { 0, 1 },
-        { 3, 4 },
-    },
-    {
-        { 0, 3 },
-        { 1, 4 },
-    },
-};
+static int im_two_channel_data(AC4DecodeContext *s, Substream *ss, int a, int b, int x, int iframe)
+{
+    int ret = two_channel_data(s, ss, (uint8_t []){ a, b }, x, iframe);
 
+    if (ret >= 0 && ss->mdct_stereo_proc[x] && ss->im_nb_pairs < FF_ARRAY_ELEMS(ss->im_pairs)) {
+        ss->im_pairs[ss->im_nb_pairs][0] = a;
+        ss->im_pairs[ss->im_nb_pairs][1] = b;
+        ss->im_nb_pairs++;
+    }
+    return ret;
+}
+
+/* Parse a chparam_info() into slot dst, using the scale factor band layout of slot ref. */
+static int im_chparam(AC4DecodeContext *s, Substream *ss, int dst, int ref)
+{
+    SubstreamChannel *t = &ss->ssch[dst], *r = &ss->ssch[ref];
+
+    t->scp = r->scp;
+    memcpy(t->sect_sfb_offset, r->sect_sfb_offset, sizeof(t->sect_sfb_offset));
+    memcpy(t->offset2sfb, r->offset2sfb, sizeof(t->offset2sfb));
+    memcpy(t->offset2g, r->offset2g, sizeof(t->offset2g));
+    memcpy(t->win_offset, r->win_offset, sizeof(t->win_offset));
+
+    return chparam_info(s, ss, dst);
+}
+
+/* chparam_info() for a'j (TS 103 190-2 5.2.3.2 step 5); ref holds the track a'j is added to. */
+static int im_chparam_aprime(AC4DecodeContext *s, Substream *ss, int j, int ref)
+{
+    int ret = im_chparam(s, ss, IM_APRIME + j, ref);
+
+    if (ret >= 0)
+        av_log(s->avctx, AV_LOG_DEBUG, "a'%d sap_mode: %d\n", j, ss->ssch[IM_APRIME + j].sap_mode);
+    return ret;
+}
+
+/*
+ * ETSI TS 103 190-2 clause 6.2.4.1. Intermediate tracks A-M go to slots 0-12 as in table 19,
+ * LFE to IM_LFE. A-SPX data goes to the slots that hold the channels it is applied to
+ * (table 8): S-CPL output channels for ASPX_SCPL, tracks for the other modes.
+ */
 static int immersive_channel_element(AC4DecodeContext *s, int lfe, int fronts, int iframe)
 {
     GetBitContext *gb = &s->gbc;
     Substream *ss = &s->substream;
     int ret;
 
-    s->ch_map[AV_CHAN_FRONT_LEFT]      = 0;
-    s->ch_map[AV_CHAN_FRONT_RIGHT]     = 1;
-    s->ch_map[AV_CHAN_FRONT_CENTER]    = 2;
-    s->ch_map[AV_CHAN_LOW_FREQUENCY]   = 7;
-    s->ch_map[AV_CHAN_SIDE_LEFT]       = 3;
-    s->ch_map[AV_CHAN_SIDE_RIGHT]      = 4;
-    s->ch_map[AV_CHAN_BACK_LEFT]       = 5;
-    s->ch_map[AV_CHAN_BACK_RIGHT]      = 6;
-    s->ch_map[AV_CHAN_TOP_FRONT_LEFT]  = 8;
-    s->ch_map[AV_CHAN_TOP_FRONT_RIGHT] = 9;
-    s->ch_map[AV_CHAN_TOP_BACK_LEFT]   = 10;
-    s->ch_map[AV_CHAN_TOP_BACK_RIGHT]  = 11;
+    s->ch_map[AV_CHAN_FRONT_LEFT]            = 0;
+    s->ch_map[AV_CHAN_FRONT_RIGHT]           = 1;
+    s->ch_map[AV_CHAN_FRONT_CENTER]          = 2;
+    s->ch_map[AV_CHAN_LOW_FREQUENCY]         = IM_LFE;
+    s->ch_map[AV_CHAN_SIDE_LEFT]             = 3;  /* Ls  */
+    s->ch_map[AV_CHAN_SIDE_RIGHT]            = 4;  /* Rs  */
+    s->ch_map[AV_CHAN_TOP_FRONT_LEFT]        = 5;  /* Tfl */
+    s->ch_map[AV_CHAN_TOP_FRONT_RIGHT]       = 6;  /* Tfr */
+    s->ch_map[AV_CHAN_BACK_LEFT]             = 7;  /* Lb  */
+    s->ch_map[AV_CHAN_BACK_RIGHT]            = 8;  /* Rb  */
+    s->ch_map[AV_CHAN_TOP_BACK_LEFT]         = 9;  /* Tbl */
+    s->ch_map[AV_CHAN_TOP_BACK_RIGHT]        = 10; /* Tbr */
+    s->ch_map[AV_CHAN_FRONT_LEFT_OF_CENTER]  = 11; /* Lscr */
+    s->ch_map[AV_CHAN_FRONT_RIGHT_OF_CENTER] = 12; /* Rscr */
+
+    ss->im_5fronts = fronts;
+    ss->im_nb_pairs = 0;
+    ss->im_nb_aprime = 0;
 
     ss->im_codec_mode = get_bits1(gb);
     if (!ss->im_codec_mode)
@@ -4573,154 +4622,137 @@ static int immersive_channel_element(AC4DecodeContext *s, int lfe, int fronts, i
     else
         ss->im_codec_mode = IM_ASPX_AJCC;
     av_log(s->avctx, AV_LOG_DEBUG, "im_codec_mode: %d\n", ss->im_codec_mode);
+    /* lets the shared A-SPX code run; A-CPL/S-CPL dispatch on im_codec_mode */
+    ss->codec_mode = ss->im_codec_mode == IM_SCPL ? CM_SIMPLE : CM_ASPX;
+
+    if (ss->im_codec_mode == IM_ASPX_AJCC) {
+        avpriv_report_missing_feature(s->avctx, "immersive A-JCC");
+        return AVERROR_PATCHWELCOME;
+    }
 
     if (iframe)
         immers_cfg(s, ss);
 
     if (lfe) {
-        ret = mono_data(s, ss, 7, 1, iframe);
+        ret = mono_data(s, ss, IM_LFE, 1, iframe);
         if (ret < 0)
             return ret;
     }
-
-    if (ss->im_codec_mode == IM_ASPX_AJCC)
-        companding_control(s, ss, 5);
 
     ss->core_5ch_grouping = get_bits(gb, 2);
     av_log(s->avctx, AV_LOG_DEBUG, "core_5ch_grouping: %d\n", ss->core_5ch_grouping);
     switch (ss->core_5ch_grouping) {
     case 0:
         ss->mode_2ch = get_bits1(gb);
-        ret = two_channel_data(s, ss, immersive_ch_index[ss->mode_2ch][0], 0, iframe);
+        ret = im_two_channel_data(s, ss, 0, ss->mode_2ch ? 3 : 1, 0, iframe);      /* A,B or A,D */
         if (ret < 0)
             return ret;
-        ret = two_channel_data(s, ss, immersive_ch_index[ss->mode_2ch][1], 1, iframe);
+        ret = im_two_channel_data(s, ss, ss->mode_2ch ? 1 : 3, 4, 1, iframe);      /* D,E or B,E */
         if (ret < 0)
             return ret;
-        ret = mono_data(s, ss, 2, 0, iframe);
+        ret = mono_data(s, ss, 2, 0, iframe);                                      /* C */
         break;
     case 1:
-        ret = three_channel_data(s, ss, (uint8_t []){0, 1, 2}, iframe);
+        ret = three_channel_data(s, ss, (uint8_t []){0, 1, 2}, iframe);            /* A,B,C */
         if (ret < 0)
             return ret;
-        ret = two_channel_data(s, ss, (uint8_t []){3, 4}, 0, iframe);
-        if (ret < 0)
-            return ret;
+        ret = im_two_channel_data(s, ss, 3, 4, 0, iframe);                         /* D,E */
         break;
     case 2:
-        ret = four_channel_data(s, ss, iframe, (uint8_t []){0, 1, 2, 3});
+        ret = four_channel_data(s, ss, iframe, (uint8_t []){0, 1, 3, 4});          /* A,B,D,E */
         if (ret < 0)
             return ret;
-        ret = mono_data(s, ss, 4, 0, iframe);
+        ret = mono_data(s, ss, 2, 0, iframe);                                      /* C */
         break;
     case 3:
-        ret = five_channel_data(s, ss, iframe, (uint8_t []){0, 1, 2, 3, 4});
+        ret = five_channel_data(s, ss, iframe, (uint8_t []){0, 1, 2, 3, 4});       /* A-E */
         break;
     }
-
     if (ret < 0)
         return ret;
 
-    if (ss->im_codec_mode != IM_ASPX_AJCC) {
-        ss->use_sap_add_ch = get_bits1(gb);
-
-        if (ss->use_sap_add_ch) {
-            ret = chparam_info(s, ss, 5);
-            if (ret < 0)
-                return ret;
-            ret = chparam_info(s, ss, 6);
-            if (ret < 0)
-                return ret;
-        }
-
-        ret = two_channel_data(s, ss, (uint8_t []){5, 6}, 2, iframe);
+    /* core_channel_config is 7CH_STATIC for every mode but A-JCC */
+    ss->use_sap_add_ch = get_bits1(gb);
+    if (ss->use_sap_add_ch) {                       /* step 3: (D, F) and (E, G) */
+        ret = im_chparam(s, ss, IM_SAP_ADD, 3);
+        if (ret < 0)
+            return ret;
+        ret = im_chparam(s, ss, IM_SAP_ADD + 1, 4);
         if (ret < 0)
             return ret;
     }
+    ret = im_two_channel_data(s, ss, 5, 6, 2, iframe);                             /* F,G */
+    if (ret < 0)
+        return ret;
 
     if (ss->im_codec_mode == IM_ASPX_SCPL) {
-        ret = aspx_data_2ch(s, ss, (uint8_t []){0, 1}, iframe);
-        if (ret < 0)
-            return ret;
-        ret = aspx_data_2ch(s, ss, (uint8_t []){2, 3}, iframe);
-        if (ret < 0)
-            return ret;
-        ret = aspx_data_1ch(s, ss, 7, iframe);
-        if (ret < 0)
-            return ret;
+        /* (Ls,Lb), (Rs,Rb), C, (L,R) or (L,Lscr), (R,Rscr), (Tfl,Tbl), (Tfr,Tbr) */
+        static const uint8_t pairs[2][6][2] = {
+            { { 3, 7 }, { 4, 8 }, { 0,  1 }, { 5,  9 }, { 6, 10 }, { 0, 0 } },
+            { { 3, 7 }, { 4, 8 }, { 0, 11 }, { 1, 12 }, { 5,  9 }, { 6, 10 } },
+        };
+        const int n = fronts ? 6 : 5;
 
-        if (fronts) {
-            ret = aspx_data_2ch(s, ss, (uint8_t []){4, 5}, iframe);
-            if (ret < 0)
-                return ret;
-            ret = aspx_data_2ch(s, ss, (uint8_t []){6, 8}, iframe);
-            if (ret < 0)
-                return ret;
-        } else {
-            ret = aspx_data_2ch(s, ss, (uint8_t []){4, 5}, iframe);
+        for (int i = 0; i < n; i++) {
+            if (i == 2) {
+                ret = aspx_data_1ch(s, ss, 2, iframe);
+                if (ret < 0)
+                    return ret;
+            }
+            ret = aspx_data_2ch(s, ss, (uint8_t *)pairs[fronts][i], iframe);
             if (ret < 0)
                 return ret;
         }
-
-        ret = aspx_data_2ch(s, ss, (uint8_t []){9, 10}, iframe);
-        if (ret < 0)
-            return ret;
-        ret = aspx_data_2ch(s, ss, (uint8_t []){10, 11}, iframe);
-        if (ret < 0)
-            return ret;
     } else if (ss->im_codec_mode != IM_SCPL) {
+        /* (A'',B''), (D'',E''), (F'',G''), C'' */
         ret = aspx_data_2ch(s, ss, (uint8_t []){0, 1}, iframe);
         if (ret < 0)
             return ret;
         ret = aspx_data_2ch(s, ss, (uint8_t []){3, 4}, iframe);
         if (ret < 0)
             return ret;
-
-        if (ss->im_codec_mode != IM_ASPX_AJCC) {
-            ret = aspx_data_2ch(s, ss, (uint8_t []){5, 6}, iframe);
-            if (ret < 0)
-                return ret;
-        }
-
+        ret = aspx_data_2ch(s, ss, (uint8_t []){5, 6}, iframe);
+        if (ret < 0)
+            return ret;
         ret = aspx_data_1ch(s, ss, 2, iframe);
         if (ret < 0)
             return ret;
     }
 
-    if (ss->im_codec_mode == IM_ASPX_AJCC)
-        ;
-
     if (ss->im_codec_mode == IM_SCPL ||
         ss->im_codec_mode == IM_ASPX_SCPL ||
         ss->im_codec_mode == IM_ASPX_ACPL_1) {
-        ret = two_channel_data(s, ss, (uint8_t []){8, 9}, 3, iframe);
+        ret = im_two_channel_data(s, ss, 7, 8, 3, iframe);                         /* H,I */
         if (ret < 0)
             return ret;
-
-        ret = two_channel_data(s, ss, (uint8_t []){10, 11}, 4, iframe);
+        ret = im_two_channel_data(s, ss, 9, 10, 4, iframe);                        /* J,K */
         if (ret < 0)
             return ret;
+        ss->im_nb_aprime = fronts ? 6 : 4;
+        for (int i = 0; i < 4; i++) {                                              /* a'0..a'3 */
+            ret = im_chparam_aprime(s, ss, i, 7 + i);
+            if (ret < 0)
+                return ret;
+        }
+        if (fronts) {
+            ret = im_two_channel_data(s, ss, 11, 12, 5, iframe);                   /* L,M */
+            if (ret < 0)
+                return ret;
+            for (int i = 0; i < 2; i++) {                                          /* a'4, a'5 */
+                ret = im_chparam_aprime(s, ss, 4 + i, 11 + i);
+                if (ret < 0)
+                    return ret;
+            }
+        }
     }
 
     if (ss->im_codec_mode == IM_ASPX_ACPL_1 ||
         ss->im_codec_mode == IM_ASPX_ACPL_2) {
-        ret = acpl_data_1ch(s, ss, 0);
-        if (ret < 0)
-            return ret;
-        ret = acpl_data_1ch(s, ss, 1);
-        if (ret < 0)
-            return ret;
-        ret = acpl_data_1ch(s, ss, 2);
-        if (ret < 0)
-            return ret;
-        ret = acpl_data_1ch(s, ss, 3);
-        if (ret < 0)
-            return ret;
-        if (fronts) {
-            ret = acpl_data_1ch(s, ss, 4);
-            if (ret < 0)
-                return ret;
-            ret = acpl_data_1ch(s, ss, 5);
+        /* modules 1-4 take Ls, Rs, Tfl, Tfr (D, E, F, G); 5 and 6 take L and R */
+        static const uint8_t in[6] = { 3, 4, 5, 6, 0, 1 };
+
+        for (int i = 0; i < (fronts ? 6 : 4); i++) {
+            ret = acpl_data_1ch(s, ss, in[i]);
             if (ret < 0)
                 return ret;
         }
@@ -5444,44 +5476,46 @@ static void scale_spec(AC4DecodeContext *s, int ch)
     }
 }
 
-static int two_channel_processing(AC4DecodeContext *s, Substream *ss,
-                                  SubstreamChannel *ssch0,
-                                  SubstreamChannel *ssch1)
+/* SAP matrixing of two tracks, with the chparam_info() and band layout taken from par. */
+static int two_channel_processing_par(AC4DecodeContext *s, Substream *ss,
+                                      SubstreamChannel *par,
+                                      SubstreamChannel *ssch0,
+                                      SubstreamChannel *ssch1)
 {
     int max_sfb_prev;
     float sap_gain;
 
     memset(ss->alpha_q, 0, sizeof(ss->alpha_q));
 
-    max_sfb_prev = get_max_sfb(s, ssch0, 0);
-    for (int g = 0; g < ssch0->scp.num_window_groups; g++) {
-        int max_sfb_g = get_max_sfb(s, ssch0, g);
+    max_sfb_prev = get_max_sfb(s, par, 0);
+    for (int g = 0; g < par->scp.num_window_groups; g++) {
+        int max_sfb_g = get_max_sfb(s, par, g);
 
         for (int sfb = 0; sfb < max_sfb_g; sfb++) {
             float m[2][2];
 
-            if (ssch0->sap_mode == 0 ||
-                (ssch0->sap_mode == 1 && ssch0->ms_used[g][sfb] == 0)) {
+            if (par->sap_mode == 0 ||
+                (par->sap_mode == 1 && par->ms_used[g][sfb] == 0)) {
                 m[0][0] = m[1][1] = 1;
                 m[0][1] = m[1][0] = 0;
-            } else if (ssch0->sap_mode == 2 ||
-                       ((ssch0->sap_mode == 1 && ssch0->ms_used[g][sfb] == 1))) {
+            } else if (par->sap_mode == 2 ||
+                       ((par->sap_mode == 1 && par->ms_used[g][sfb] == 1))) {
                 m[0][0] =
                 m[0][1] =
                 m[1][0] =  1;
                 m[1][1] = -1;
-            } else if (ssch0->sap_mode == 3) {
-                if (ssch0->sap_coeff_used[g][sfb]) { // setup alpha_q[g][sfb]
+            } else if (par->sap_mode == 3) {
+                if (par->sap_coeff_used[g][sfb]) { // setup alpha_q[g][sfb]
                     if (sfb & 1) {
                         ss->alpha_q[g][sfb] = ss->alpha_q[g][sfb-1];
                     } else {
-                        int delta = ssch0->dpcm_alpha_q[g][sfb] - 60;
+                        int delta = par->dpcm_alpha_q[g][sfb] - 60;
                         int code_delta;
 
                         if ((g == 0) || (max_sfb_g != max_sfb_prev)) {
                             code_delta = 0;
                         } else {
-                            code_delta = ssch0->delta_code_time;
+                            code_delta = par->delta_code_time;
                         }
 
                         if (code_delta) {
@@ -5513,8 +5547,8 @@ static int two_channel_processing(AC4DecodeContext *s, Substream *ss,
     }
 
     for (int k = 0; k < s->frame_len_base; k++) {
-        int sfb = ssch0->offset2sfb[k];
-        int g = ssch0->offset2g[k];
+        int sfb = par->offset2sfb[k];
+        int g = par->offset2g[k];
         float a = ss->matrix_stereo[g][sfb][0][0];
         float b = ss->matrix_stereo[g][sfb][0][1];
         float c = ss->matrix_stereo[g][sfb][1][0];
@@ -5531,6 +5565,60 @@ static int two_channel_processing(AC4DecodeContext *s, Substream *ss,
     }
 
     return 0;
+}
+
+static int two_channel_processing(AC4DecodeContext *s, Substream *ss,
+                                  SubstreamChannel *ssch0,
+                                  SubstreamChannel *ssch1)
+{
+    return two_channel_processing_par(s, ss, ssch0, ssch0, ssch1);
+}
+
+/*
+ * TS 103 190-2 5.2.3.2 step 5: t'' = a'j x' + t' for the pairs (x, t) of table 20. Full SAP
+ * (sap_mode 3) gives a'j as the SAP gain alpha_q * 0.1 per band (M/S signalling: see below).
+ * That is the full-SAP
+ * matrix of TS 103 190-1 5.3.2 (o0 = (1+g) x + t, o1 = (1-g) x - t), so reuse it:
+ * t'' = (o0 - o1) / 2, and x = (o0 + o1) / 2 is restored.
+ */
+static void immersive_aprime(AC4DecodeContext *s, Substream *ss)
+{
+    static const uint8_t pair[6][2] = { { 3, 7 }, { 4, 8 }, { 5, 9 }, { 6, 10 }, { 0, 11 }, { 1, 12 } };
+
+    for (int j = 0; j < ss->im_nb_aprime; j++) {
+        SubstreamChannel *par = &ss->ssch[IM_APRIME + j];
+        SubstreamChannel *x = &ss->ssch[pair[j][0]], *t = &ss->ssch[pair[j][1]];
+
+        /*
+         * Deviation from the spec text. TS 103 190-2 (V1.1.1-V1.3.1) 5.2.3.2 step 5 sets a'j = 0
+         * unless sap_mode is full SAP. Dolby's 7.1.4 channel-check stream (S-CPL) codes each
+         * height announcement as F'/G' with J'/K' = 0 and mostly sap_mode 2 in the a'j
+         * elements; with a'j = 0 every height plays equally front and back (0 dB isolation).
+         * Taking M/S-signalled bands as a'j = 1 (all bands for mode 2, ms_used bands for mode 1)
+         * isolates them (TFL +11 dB, TFR +60 dB) and keeps table 20's form t'' = a'j x' + t'.
+         * Rejected alternatives: full M/S on the pair (same result here, but changes x'', which
+         * table 20 doesn't); a' = c = 1 - g for full SAP (surround isolation +14.8/+2.4 dB drops
+         * to -9.5/-3.7 dB). Unconfirmed against a reference decoder.
+         */
+        if (par->sap_mode == 1 || par->sap_mode == 2) {
+            for (int k = 0; k < s->frame_len_base; k++) {
+                const int g = t->offset2g[k], sfb = t->offset2sfb[k];
+
+                if (par->sap_mode == 2 || par->ms_used[g][sfb])
+                    t->scaled_spec[k] += x->scaled_spec[k];
+            }
+            continue;
+        }
+        if (par->sap_mode != 3)
+            continue;
+        two_channel_processing_par(s, ss, par, x, t);
+        for (int k = 0; k < s->frame_len_base; k++) {
+            const float o0 = x->scaled_spec[k], o1 = t->scaled_spec[k];
+
+            x->scaled_spec[k] = 0.5f * (o0 + o1);
+            t->scaled_spec[k] = 0.5f * (o0 - o1);
+        }
+    }
 }
 
 static int stereo_processing(AC4DecodeContext *s, Substream *ss)
@@ -7031,12 +7119,13 @@ static void acpl_ducker_gains(ACPLModule *m, int num_ts, float gain[MAX_QMF_TSLO
 
 /*
  * One A-CPL module (pseudocode 115-117): x0 = in0 (parameters in in0's acpl data), optional
- * residual in1, decorrelator d. Writes z0 to out0 and z1 * out1_gain to out1; out0 may be
- * in0 and out1 may be in1.
+ * residual in1, decorrelator d. Writes z0 * out0_gain to out0 and z1 * out1_gain to out1;
+ * out0 may be in0 and out1 may be in1.
  */
 static void acpl_module(AC4DecodeContext *s, Substream *ss, ACPLModule *m, int d,
                         SubstreamChannel *in0, SubstreamChannel *in1,
-                        SubstreamChannel *out0, SubstreamChannel *out1, float out1_gain)
+                        SubstreamChannel *out0, SubstreamChannel *out1,
+                        float out0_gain, float out1_gain)
 {
     const int num_ts = s->num_qmf_timeslots;
     const int id = ss->acpl_num_param_bands_id;
@@ -7074,7 +7163,7 @@ static void acpl_module(AC4DecodeContext *s, Substream *ss, ACPLModule *m, int d
                     z0 = 0.5f * (x0 * (1.f + a) + y * b);
                     z1 = 0.5f * (x0 * (1.f - a) - y * b);
                 }
-                out0->Q[c][ts][sb] = z0;
+                out0->Q[c][ts][sb] = z0 * out0_gain;
                 out1->Q[c][ts][sb] = z1 * out1_gain;
             }
         }
@@ -7103,19 +7192,112 @@ static void acpl_processing(AC4DecodeContext *s, Substream *ss, int channel_mode
     switch (channel_mode) {
     case 1: /* channel pair element, clause 5.7.7.5 */
         acpl_module(s, ss, &s->acpl[0], 0, &ss->ssch[0], partial ? &ss->ssch[1] : NULL,
-                    &ss->ssch[0], &ss->ssch[1], 1.f);
+                    &ss->ssch[0], &ss->ssch[1], 1.f, 1.f);
         break;
     case 3:
     case 4: /* 5_X element, clause 5.7.7.6.1: L -> (L, Ls), R -> (R, Rs); C passes through.
              * ASPX_ACPL_1 residuals are only located for coding_config 1 (channels 3, 4). */
         acpl_module(s, ss, &s->acpl[0], 0, &ss->ssch[0],
                     partial && ss->coding_config ? &ss->ssch[3] : NULL,
-                    &ss->ssch[0], &ss->ssch[3], M_SQRT2);
+                    &ss->ssch[0], &ss->ssch[3], 1.f, M_SQRT2);
         acpl_module(s, ss, &s->acpl[1], 1, &ss->ssch[1],
                     partial && ss->coding_config ? &ss->ssch[4] : NULL,
-                    &ss->ssch[1], &ss->ssch[4], M_SQRT2);
+                    &ss->ssch[1], &ss->ssch[4], 1.f, M_SQRT2);
         break;
     }
+}
+
+static void im_scale_slot(Substream *ss, int slot, float g)
+{
+    SubstreamChannel *ssch = &ss->ssch[slot];
+
+    for (int c = 0; c < 2; c++)
+        for (int ts = 0; ts < MAX_QMF_TSLOTS; ts++)
+            for (int sb = 0; sb < MAX_QMF_BANDS; sb++)
+                ssch->Q[c][ts][sb] *= g;
+}
+
+/* (x, y) -> (g (x + y), g (x - y)) in place, on QMF matrices */
+static void im_sum_diff(Substream *ss, int a, int b, float g)
+{
+    SubstreamChannel *x = &ss->ssch[a], *y = &ss->ssch[b];
+
+    for (int c = 0; c < 2; c++) {
+        for (int ts = 0; ts < MAX_QMF_TSLOTS; ts++) {
+            for (int sb = 0; sb < MAX_QMF_BANDS; sb++) {
+                const float p = x->Q[c][ts][sb], q = y->Q[c][ts][sb];
+
+                x->Q[c][ts][sb] = g * (p + q);
+                y->Q[c][ts][sb] = g * (p - q);
+            }
+        }
+    }
+}
+
+/*
+ * S-CPL, ETSI TS 103 190-2 clause 5.3.3.1 (table 23). Specified on the IMDCT output, applied
+ * here to the QMF matrices, which is equivalent: the matrix is fixed and QMF analysis is linear.
+ * Runs before A-SPX, so the outputs land in the slots holding their A-SPX data.
+ */
+static void immersive_scpl(Substream *ss)
+{
+    const int scpl = ss->im_codec_mode == IM_SCPL;
+    const float c_gain = scpl ? 2.f : 1.f;
+    const float m_gain = scpl ? M_SQRT2 : 1.f;
+
+    if (ss->im_5fronts) {
+        im_sum_diff(ss, 0, 11, 1.f);  /* (A'', L'') -> (L, Lscr) */
+        im_sum_diff(ss, 1, 12, 1.f);  /* (B'', M'') -> (R, Rscr) */
+    } else {
+        im_scale_slot(ss, 0, c_gain);
+        im_scale_slot(ss, 1, c_gain);
+    }
+    im_scale_slot(ss, 2, c_gain);
+    im_sum_diff(ss, 3, 7,  m_gain);   /* (D'', H'') -> (Ls, Lb)   */
+    im_sum_diff(ss, 4, 8,  m_gain);   /* (E'', I'') -> (Rs, Rb)   */
+    im_sum_diff(ss, 5, 9,  m_gain);   /* (F'', J'') -> (Tfl, Tbl) */
+    im_sum_diff(ss, 6, 10, m_gain);   /* (G'', K'') -> (Tfr, Tbr) */
+}
+
+/* Output gains after A-SPX for ASPX_SCPL, clause 4.8.3.11.3 (tables 10 and 11). */
+static void immersive_aspx_scpl_gains(Substream *ss)
+{
+    if (ss->im_5fronts) {
+        im_scale_slot(ss, 2, 2.f);
+    } else {
+        for (int i = 0; i < 3; i++)
+            im_scale_slot(ss, i, 2.f);
+    }
+    for (int i = 3; i <= 10; i++)
+        im_scale_slot(ss, i, M_SQRT2);
+}
+
+/* A-CPL for the immersive_channel_element, ETSI TS 103 190-2 clause 5.5.2 (pseudocode 2). */
+static void immersive_acpl(AC4DecodeContext *s, Substream *ss)
+{
+    const int partial = ss->im_codec_mode == IM_ASPX_ACPL_1;
+    /* input slot (x5, x6, x9, x10, x0, x1), residual slot, decorrelator, output slots */
+    static const struct { uint8_t in, res, d, out0, out1; } mod[6] = {
+        { 3, 7,  0, 3, 7  },  /* Ls  -> (Ls,  Lb)   */
+        { 4, 8,  0, 4, 8  },  /* Rs  -> (Rs,  Rb)   */
+        { 5, 9,  1, 5, 9  },  /* Tfl -> (Tfl, Tbl)  */
+        { 6, 10, 1, 6, 10 },  /* Tfr -> (Tfr, Tbr)  */
+        { 0, 11, 2, 0, 11 },  /* L   -> (L,   Lscr) */
+        { 1, 12, 2, 1, 12 },  /* R   -> (R,   Rscr) */
+    };
+
+    for (int i = 0; i < (ss->im_5fronts ? 6 : 4); i++) {
+        const float g = i < 4 ? M_SQRT2 : 1.f;
+
+        acpl_module(s, ss, &s->acpl[i], mod[i].d, &ss->ssch[mod[i].in],
+                    partial ? &ss->ssch[mod[i].res] : NULL,
+                    &ss->ssch[mod[i].out0], &ss->ssch[mod[i].out1], g, g);
+    }
+    if (!ss->im_5fronts) {
+        im_scale_slot(ss, 0, 2.f);
+        im_scale_slot(ss, 1, 2.f);
+    }
+    im_scale_slot(ss, 2, 2.f);
 }
 
 static void decode_channel(AC4DecodeContext *s, int ch, float *pcm)
@@ -7131,7 +7313,7 @@ static int ac4_decode_frame(AVCodecContext *avctx, AVFrame *frame,
 {
     AC4DecodeContext *s = avctx->priv_data;
     GetBitContext *gb = &s->gbc;
-    int ret, start_offset = 0;
+    int ret, start_offset = 0, immersive, nb_slots;
     SubstreamInfo *ssinfo;
     int presentation;
     uint32_t header;
@@ -7211,7 +7393,10 @@ static int ac4_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     if (get_bits_left(gb) < 0)
         av_log(s->avctx, AV_LOG_WARNING, "overread\n");
 
-    for (int ch = 0; ch < avctx->ch_layout.nb_channels; ch++)
+    immersive = ssinfo->channel_mode >= 11 && ssinfo->channel_mode <= 14;
+    nb_slots = immersive ? IM_NB_SLOTS : avctx->ch_layout.nb_channels;
+
+    for (int ch = 0; ch < nb_slots; ch++)
         scale_spec(s, ch);
 
     switch (ssinfo->channel_mode) {
@@ -7225,18 +7410,49 @@ static int ac4_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     case 4:
         m5channel_processing(s, &s->substream);
         break;
+    case 11:
+    case 12:
+    case 13:
+    case 14:
+        for (int i = 0; i < s->substream.im_nb_pairs; i++)
+            two_channel_processing(s, &s->substream,
+                                   &s->substream.ssch[s->substream.im_pairs[i][0]],
+                                   &s->substream.ssch[s->substream.im_pairs[i][1]]);
+        if (s->substream.use_sap_add_ch) { /* TS 103 190-2 5.2.3.2 step 4 */
+            Substream *ss = &s->substream;
+
+            two_channel_processing_par(s, ss, &ss->ssch[IM_SAP_ADD],     &ss->ssch[3], &ss->ssch[5]);
+            two_channel_processing_par(s, ss, &ss->ssch[IM_SAP_ADD + 1], &ss->ssch[4], &ss->ssch[6]);
+        }
+        immersive_aprime(s, &s->substream);
+        break;
     }
 
-    for (int ch = 0; ch < avctx->ch_layout.nb_channels; ch++)
+    for (int ch = 0; ch < nb_slots; ch++)
         prepare_channel(s, ch);
 
-    channels_companding(s, &s->substream, avctx->ch_layout.nb_channels);
+    if (immersive) {
+        /* companding is only used with A-JCC, which isn't supported */
+        if (s->substream.im_codec_mode == IM_SCPL || s->substream.im_codec_mode == IM_ASPX_SCPL)
+            immersive_scpl(&s->substream);
+        /* A-SPX on slots 0-12; never on the LFE */
+        ret = channels_aspx_processing(s, &s->substream, IM_LFE);
+        if (ret < 0)
+            goto error;
+        if (s->substream.im_codec_mode == IM_ASPX_SCPL)
+            immersive_aspx_scpl_gains(&s->substream);
+        else if (s->substream.im_codec_mode == IM_ASPX_ACPL_1 ||
+                 s->substream.im_codec_mode == IM_ASPX_ACPL_2)
+            immersive_acpl(s, &s->substream);
+    } else {
+        channels_companding(s, &s->substream, avctx->ch_layout.nb_channels);
 
-    ret = channels_aspx_processing(s, &s->substream, avctx->ch_layout.nb_channels);
-    if (ret < 0)
-        goto error;
+        ret = channels_aspx_processing(s, &s->substream, avctx->ch_layout.nb_channels);
+        if (ret < 0)
+            goto error;
 
-    acpl_processing(s, &s->substream, ssinfo->channel_mode);
+        acpl_processing(s, &s->substream, ssinfo->channel_mode);
+    }
 
     if (get_bits_left(gb) > 0)
         av_log(s->avctx, AV_LOG_DEBUG, "underread %d\n", get_bits_left(gb));
