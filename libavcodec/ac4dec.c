@@ -466,6 +466,24 @@ typedef struct ACPLModule {
     int   beta_q_prev[16];
 } ACPLModule;
 
+#define RS_TAPS   64
+#define RS_HALF   (RS_TAPS / 2)
+#define RS_MAX_CH 24
+#define RS_BUF    (2 * RS_TAPS + 2048)
+
+/**
+ * Sampling rate converter from the internal rate to the external one (ETSI TS 103 190-1
+ * 6.2.15, ratios of table 83): rational polyphase, Kaiser-windowed sinc.
+ */
+typedef struct AC4Resampler {
+    int      up, down;   ///< output rate / input rate = up / down (reduced); 0 = not set up
+    int      nb_ch;
+    int64_t  t;          ///< next output position, in 1/up input samples, relative to buf[][0]
+    int      fill;       ///< valid input samples in buf[][]
+    float   *coef;       ///< [up][RS_TAPS]
+    float    buf[RS_MAX_CH][RS_BUF];
+} AC4Resampler;
+
 typedef struct AC4DecodeContext {
     AVClass        *class;                  ///< class for AVOptions
     AVCodecContext *avctx;                  ///< parent context
@@ -518,6 +536,7 @@ typedef struct AC4DecodeContext {
     Substream          substream;
 
     ACPLModule         acpl[6];
+    AC4Resampler       rs;
 } AC4DecodeContext;
 
 enum StrideFlag {
@@ -7300,6 +7319,100 @@ static void immersive_acpl(AC4DecodeContext *s, Substream *ss)
     im_scale_slot(ss, 2, 2.f);
 }
 
+static double rs_bessel_i0(double x)
+{
+    double sum = 1.0, term = 1.0;
+
+    for (int k = 1; k < 50; k++) {
+        term *= (x / (2 * k)) * (x / (2 * k));
+        sum  += term;
+        if (term < sum * 1e-12)
+            break;
+    }
+    return sum;
+}
+
+static int rs_setup(AC4Resampler *rs, int up, int down, int nb_ch)
+{
+    const double beta = 8.0, i0_beta = rs_bessel_i0(beta);
+    const double fc = 0.95 * FFMIN(1.0, (double)up / down); /* of the input Nyquist frequency */
+
+    if (rs->up == up && rs->down == down && rs->nb_ch == nb_ch)
+        return 0;
+
+    av_freep(&rs->coef);
+    rs->coef = av_malloc_array(up, RS_TAPS * sizeof(*rs->coef));
+    if (!rs->coef) {
+        rs->up = 0;
+        return AVERROR(ENOMEM);
+    }
+
+    for (int p = 0; p < up; p++) {
+        float *c = rs->coef + p * RS_TAPS;
+        double sum = 0.0;
+
+        for (int j = 0; j < RS_TAPS; j++) {
+            /* distance from the output position to input sample i0 - RS_HALF + 1 + j */
+            const double d = RS_HALF - 1 - j + (double)p / up;
+            const double x = d / RS_HALF;
+            const double w = fabs(x) < 1.0 ? rs_bessel_i0(beta * sqrt(1.0 - x * x)) / i0_beta : 0.0;
+            const double a = M_PI * fc * d;
+            const double h = fabs(a) < 1e-12 ? fc : fc * sin(a) / a;
+
+            c[j] = h * w;
+            sum += c[j];
+        }
+        for (int j = 0; j < RS_TAPS; j++)
+            c[j] /= sum; /* unity gain at DC for every phase */
+    }
+
+    rs->up    = up;
+    rs->down  = down;
+    rs->nb_ch = nb_ch;
+    rs->fill  = RS_HALF - 1;  /* zero history before the first input sample */
+    rs->t     = (int64_t)(RS_HALF - 1) * up;
+    memset(rs->buf, 0, sizeof(rs->buf));
+    return 0;
+}
+
+/* Number of outputs available once avail input samples are buffered. */
+static int rs_count(const AC4Resampler *rs, int avail)
+{
+    int n = 0;
+
+    for (int64_t t = rs->t; t / rs->up + RS_HALF < avail; t += rs->down)
+        n++;
+    return n;
+}
+
+static void rs_run(AC4Resampler *rs, int ch, float *out, int nb_out)
+{
+    int64_t t = rs->t;
+
+    for (int n = 0; n < nb_out; n++, t += rs->down) {
+        const int64_t i0 = t / rs->up;
+        const float *c = rs->coef + (t % rs->up) * RS_TAPS;
+        const float *x = rs->buf[ch] + i0 - RS_HALF + 1;
+        float y = 0.f;
+
+        for (int j = 0; j < RS_TAPS; j++)
+            y += x[j] * c[j];
+        out[n] = y;
+    }
+}
+
+/* Drop input that no future output needs. */
+static void rs_advance(AC4Resampler *rs, int avail, int nb_out)
+{
+    const int64_t t = rs->t + (int64_t)nb_out * rs->down;
+    const int keep_from = t / rs->up - RS_HALF + 1;
+
+    for (int ch = 0; ch < rs->nb_ch; ch++)
+        memmove(rs->buf[ch], rs->buf[ch] + keep_from, (avail - keep_from) * sizeof(float));
+    rs->fill = avail - keep_from;
+    rs->t    = t - (int64_t)keep_from * rs->up;
+}
+
 static void decode_channel(AC4DecodeContext *s, int ch, float *pcm)
 {
     Substream *ss = &s->substream;
@@ -7313,7 +7426,7 @@ static int ac4_decode_frame(AVCodecContext *avctx, AVFrame *frame,
 {
     AC4DecodeContext *s = avctx->priv_data;
     GetBitContext *gb = &s->gbc;
-    int ret, start_offset = 0, immersive, nb_slots;
+    int ret, start_offset = 0, immersive, nb_slots, nb_ch, up, down;
     SubstreamInfo *ssinfo;
     int presentation;
     uint32_t header;
@@ -7362,10 +7475,6 @@ static int ac4_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     }
 
     av_channel_layout_copy(&avctx->ch_layout, &channel_mode_layouts[ssinfo->channel_mode]);
-    avctx->sample_rate = av_rescale(avctx->sample_rate,
-                                    s->resampling_ratio.den,
-                                    s->resampling_ratio.num);
-    frame->nb_samples = s->frame_len_base;
 
     skip_bits_long(gb, s->payload_base * 8);
 
@@ -7457,14 +7566,39 @@ static int ac4_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     if (get_bits_left(gb) > 0)
         av_log(s->avctx, AV_LOG_DEBUG, "underread %d\n", get_bits_left(gb));
 
-    if ((ret = ff_get_buffer(avctx, frame, 0)) < 0)
-        return ret;
+    av_reduce(&up, &down, s->resampling_ratio.num, s->resampling_ratio.den, INT_MAX);
+    nb_ch = avctx->ch_layout.nb_channels;
 
-    for (int ch = 0; ch < avctx->ch_layout.nb_channels; ch++) {
-        const int sch = av_channel_layout_channel_from_index(&avctx->ch_layout, ch);
-        const int dch = s->ch_map[sch];
+    if (up == down || nb_ch > RS_MAX_CH) {
+        /* internal rate is the external rate: no conversion */
+        frame->nb_samples = s->frame_len_base;
+        if ((ret = ff_get_buffer(avctx, frame, 0)) < 0)
+            return ret;
+        for (int ch = 0; ch < nb_ch; ch++) {
+            const int sch = av_channel_layout_channel_from_index(&avctx->ch_layout, ch);
 
-        decode_channel(s, dch, (float *)frame->extended_data[ch]);
+            decode_channel(s, s->ch_map[sch], (float *)frame->extended_data[ch]);
+        }
+    } else {
+        AC4Resampler *rs = &s->rs;
+        int avail, nb_out;
+
+        if ((ret = rs_setup(rs, up, down, nb_ch)) < 0)
+            return ret;
+        avail = rs->fill + s->frame_len_base;
+        for (int ch = 0; ch < nb_ch; ch++) {
+            const int sch = av_channel_layout_channel_from_index(&avctx->ch_layout, ch);
+
+            decode_channel(s, s->ch_map[sch], rs->buf[ch] + rs->fill);
+        }
+
+        nb_out = rs_count(rs, avail);
+        frame->nb_samples = nb_out;
+        if ((ret = ff_get_buffer(avctx, frame, 0)) < 0)
+            return ret;
+        for (int ch = 0; ch < nb_ch; ch++)
+            rs_run(rs, ch, (float *)frame->extended_data[ch], nb_out);
+        rs_advance(rs, avail, nb_out);
     }
 
     if (s->iframe_global)
@@ -7491,6 +7625,7 @@ static av_cold void ac4_flush(AVCodecContext *avctx)
     s->have_iframe = 0;
     s->sequence_counter_prev = 0;
     memset(s->acpl, 0, sizeof(s->acpl));
+    s->rs.up = 0; /* re-initialize the converter, history included */
 }
 
 static av_cold int ac4_decode_end(AVCodecContext *avctx)
@@ -7498,6 +7633,7 @@ static av_cold int ac4_decode_end(AVCodecContext *avctx)
     AC4DecodeContext *s = avctx->priv_data;
 
     av_freep(&s->fdsp);
+    av_freep(&s->rs.coef);
 
     for (int j = 0; j < 8; j++)
         for (int i = 0; i < 5; i++)
