@@ -22,9 +22,10 @@
  * @file
  * AC-4 audio parser
  *
- * Determines the duration for each packet.
+ * Splits sync frames into one packet per frame and determines the duration of each.
  */
 
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem_internal.h"
 #include "libavutil/rational.h"
 #include "ac4dec_data.h"
@@ -49,17 +50,111 @@ static int variable_bits(GetBitContext *gb, int bits)
     return value;
 }
 
+#define AC4_SYNC_HEADER_MAX 7
+
+typedef struct AC4ParseContext {
+    ParseContext pc;
+    int remaining;  ///< bytes of the current sync frame not yet seen, 0 at a frame start
+} AC4ParseContext;
+
+/**
+ * Size of the AC-4 sync frame (ETSI TS 103 190-1 Annex G) starting at buf, including
+ * its header and CRC: 0 if buf doesn't start with a sync word, -1 if more bytes are
+ * needed to tell.
+ */
+static int ac4_sync_frame_size(const uint8_t *buf, int size)
+{
+    int sync, frame_size;
+
+    if (size < 2)
+        return -1;
+    sync = AV_RB16(buf);
+    if (sync != 0xAC40 && sync != 0xAC41)
+        return 0;
+    if (size < 4)
+        return -1;
+    frame_size = AV_RB16(buf + 2);
+    if (frame_size == 0xFFFF) {
+        if (size < AC4_SYNC_HEADER_MAX)
+            return -1;
+        frame_size = 7 + AV_RB24(buf + 4);
+    } else {
+        frame_size += 4;
+    }
+    return frame_size + (sync == 0xAC41 ? 2 : 0);
+}
+
+/**
+ * Find where the current frame ends in buf, as ff_combine_frame() expects. Sync frames
+ * are split on their declared sizes, so a PES packet carrying several frames (common at
+ * fractional frame rates) yields one packet per frame. Input without sync words (raw
+ * frames, e.g. from MP4) is passed through as it arrives.
+ */
+static int ac4_find_frame_end(AC4ParseContext *ac, const uint8_t *buf, int buf_size)
+{
+    ParseContext *pc = &ac->pc;
+    uint8_t hdr[AC4_SYNC_HEADER_MAX];
+    int have, frame_size, left;
+
+    if (ac->remaining > 0) {
+        if (ac->remaining <= buf_size) {
+            int next = ac->remaining;
+            ac->remaining = 0;
+            return next;
+        }
+        ac->remaining -= buf_size;
+        return END_NOT_FOUND;
+    }
+
+    /* At a frame start: the header may be split between the buffered bytes and buf. */
+    have = FFMIN(pc->index, AC4_SYNC_HEADER_MAX);
+    memcpy(hdr, pc->buffer, have);
+    memcpy(hdr + have, buf, FFMIN(AC4_SYNC_HEADER_MAX - have, buf_size));
+    frame_size = ac4_sync_frame_size(hdr, have + FFMIN(AC4_SYNC_HEADER_MAX - have, buf_size));
+    if (frame_size < 0)
+        return END_NOT_FOUND;
+    if (frame_size == 0)
+        return buf_size;
+
+    left = frame_size - pc->index;
+    if (left <= buf_size)
+        return left;
+    ac->remaining = left - buf_size;
+    return END_NOT_FOUND;
+}
+
 static int ac4_parse(AVCodecParserContext *s1, AVCodecContext *avctx,
                      const uint8_t **poutbuf, int *poutbuf_size,
                      const uint8_t *buf, int buf_size)
 {
-    int version, frame_rate_index, ret, fs_index;
+    AC4ParseContext *ac = s1->priv_data;
+    int version, frame_rate_index, ret, fs_index, next, toc_offset = 0;
     AVRational resampling_ratio;
     GetBitContext gbc, *gb = &gbc;
 
-    ret = init_get_bits8(gb, buf, buf_size);
+    if (s1->flags & PARSER_FLAG_COMPLETE_FRAMES) {
+        next = buf_size;
+    } else {
+        next = ac4_find_frame_end(ac, buf, buf_size);
+        if (ff_combine_frame(&ac->pc, next, &buf, &buf_size) < 0) {
+            *poutbuf      = NULL;
+            *poutbuf_size = 0;
+            return buf_size;
+        }
+    }
+
+    *poutbuf      = buf;
+    *poutbuf_size = buf_size;
+
+    /* Packet analysis: skip the sync header, if any, to reach the TOC. */
+    if (buf_size >= 4 && (AV_RB16(buf) == 0xAC40 || AV_RB16(buf) == 0xAC41))
+        toc_offset = AV_RB16(buf + 2) == 0xFFFF ? 7 : 4;
+    if (buf_size - toc_offset < 3)
+        return next;
+
+    ret = init_get_bits8(gb, buf + toc_offset, buf_size - toc_offset);
     if (ret < 0)
-        return ret;
+        return next;
 
     version = get_bits(gb, 2);
     if (version == 3)
@@ -84,14 +179,12 @@ static int ac4_parse(AVCodecParserContext *s1, AVCodecContext *avctx,
                                     resampling_ratio.den,
                                     resampling_ratio.num);
 
-    /* always return the full packet. this parser isn't doing any splitting or
-       combining, only packet analysis */
-    *poutbuf      = buf;
-    *poutbuf_size = buf_size;
-    return buf_size;
+    return next;
 }
 
 const FFCodecParser ff_ac4_parser = {
     PARSER_CODEC_LIST(AV_CODEC_ID_AC4),
-    .parse = ac4_parse,
+    .priv_data_size = sizeof(AC4ParseContext),
+    .parse          = ac4_parse,
+    .close          = ff_parse_close,
 };
