@@ -353,19 +353,21 @@ static const uint16_t aspx_hcb_noise_balance_dt_codes[25] = {
 
 static const uint8_t aspx_codebook_signal_off[2][2] = { { 70, 35 }, { 24, 12 } };
 
+/* [data_type][quant_mode (0 = fine, 1 = coarse)][F0, DF, DT]: the codebook's centre index
+ * (signed values), or 0 for the unsigned F0 codebooks of alpha, beta and beta3. */
 static const uint8_t acpl_codebook_signal_off[4][2][3] = {
     {
-        { 0, 16, 16 },
         { 0, 32, 32 },
-    }, {
-        { 0, 4, 4 },
-        { 0, 8, 8 },
-    }, {
-        { 0,  8,  8 },
         { 0, 16, 16 },
     }, {
-        { 10, 20, 20 },
+        { 0, 8, 8 },
+        { 0, 4, 4 },
+    }, {
+        { 0, 16, 16 },
+        { 0,  8,  8 },
+    }, {
         { 20, 40, 40 },
+        { 10, 20, 20 },
     },
 };
 
