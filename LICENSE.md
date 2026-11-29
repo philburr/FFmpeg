@@ -23,6 +23,11 @@ Specifically, the GPL parts of FFmpeg are:
     - `libswresample/tests/swresample.c`
     - `tests/checkasm/*`
     - `tests/tiny_ssim.c`
+- the AC-4 decoder and parser in libavcodec, ported from Librempeg (GPL version 3
+  or later; built only with `--enable-gpl --enable-version3`):
+    - `ac4dec.c`
+    - `ac4dec_data.h`
+    - `ac4_parser.c`
 - the following filters in libavfilter:
     - `signature_lookup.c`
     - `vf_blackframe.c`
